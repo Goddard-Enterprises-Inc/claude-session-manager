@@ -10,6 +10,12 @@ Automatic context management for Claude Code sessions. Extracts knowledge from p
 - **Auto-Context Injection**: Automatically update CLAUDE.md with relevant context
 - **Hash-based Caching**: Only process changed sessions (fast 30-minute cron runs)
 
+## Requirements
+
+- **Python 3.6+** (uses only standard library - no pip dependencies)
+- **Claude Code** installed (`~/.claude/` directory exists)
+- **Linux/macOS** (cron for auto-updates)
+
 ## Quick Start
 
 ```bash
@@ -18,7 +24,9 @@ git clone https://github.com/KGoddardAdmin/claude-session-manager.git ~/projects
 
 # Run the setup script (creates DBs, symlinks, offers cron setup)
 cd ~/projects/claude-session-manager
-python3 setup.py
+python3 setup.py          # Interactive mode
+# or
+python3 setup.py --auto   # Fully automated, no prompts
 ```
 
 The setup script will:
