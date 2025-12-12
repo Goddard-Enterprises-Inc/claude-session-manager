@@ -8,11 +8,16 @@ Run this after cloning to:
 3. Set up CLI symlink
 4. Configure cron jobs (optional)
 5. Run initial session scan
+
+Usage:
+  python3 setup.py          # Interactive mode
+  python3 setup.py --auto   # Fully automated, no prompts
 """
 
 import os
 import sys
 import subprocess
+import argparse
 from pathlib import Path
 
 # Paths
@@ -20,6 +25,9 @@ PROJECT_DIR = Path(__file__).parent.resolve()
 HOME = Path.home()
 CLAUDE_DIR = HOME / ".claude"
 LOCAL_BIN = HOME / ".local" / "bin"
+
+# Global flag for auto mode
+AUTO_MODE = False
 
 
 def print_header(msg):
@@ -127,6 +135,13 @@ def check_claude_dir():
     return True
 
 
+def prompt(message, default='n'):
+    """Prompt user or return default in auto mode."""
+    if AUTO_MODE:
+        return 'y' if default.lower() == 'y' else default.lower()
+    return input(message).strip().lower() or default.lower()
+
+
 def setup_cron_jobs():
     """Offer to set up cron jobs."""
     print_step("Cron job setup...")
@@ -135,7 +150,7 @@ def setup_cron_jobs():
     print(f"  */30 * * * * {PROJECT_DIR}/update-context.sh  # Auto-context every 30 min")
     print(f"  0 2 * * * {PROJECT_DIR}/backup-db.sh          # Daily backup at 2 AM")
 
-    response = input("\nAdd these cron jobs? [y/N]: ").strip().lower()
+    response = prompt("\nAdd these cron jobs? [y/N]: ", 'y' if AUTO_MODE else 'n')
 
     if response == 'y':
         # Get existing crontab
@@ -184,7 +199,7 @@ def run_bulk_extract():
     """Offer to run bulk knowledge extraction."""
     print_step("Knowledge extraction...")
 
-    response = input("\nRun bulk knowledge extraction from all sessions? [y/N]: ").strip().lower()
+    response = prompt("\nRun bulk knowledge extraction from all sessions? [y/N]: ", 'y' if AUTO_MODE else 'n')
 
     if response == 'y':
         print("  This may take a few minutes...")
@@ -216,7 +231,7 @@ def setup_claude_md_injection():
     if "AUTO-CONTEXT-START" in content:
         print_success("Auto-context section already present in CLAUDE.md")
     else:
-        response = input("\nAdd auto-context section to CLAUDE.md? [Y/n]: ").strip().lower()
+        response = prompt("\nAdd auto-context section to CLAUDE.md? [Y/n]: ", 'y')
 
         if response != 'n':
             result = subprocess.run(
@@ -258,7 +273,19 @@ Documentation:
 
 
 def main():
-    print_header("Claude Session Manager Setup")
+    global AUTO_MODE
+
+    parser = argparse.ArgumentParser(description="Claude Session Manager Setup")
+    parser.add_argument('--auto', action='store_true',
+                        help='Fully automated setup, no prompts (uses sensible defaults)')
+    args = parser.parse_args()
+
+    AUTO_MODE = args.auto
+
+    if AUTO_MODE:
+        print_header("Claude Session Manager Setup (Automated)")
+    else:
+        print_header("Claude Session Manager Setup")
 
     # Check prerequisites
     has_claude = check_claude_dir()
