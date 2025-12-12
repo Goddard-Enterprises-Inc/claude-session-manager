@@ -10,26 +10,49 @@ Automatic context management for Claude Code sessions. Extracts knowledge from p
 - **Auto-Context Injection**: Automatically update CLAUDE.md with relevant context
 - **Hash-based Caching**: Only process changed sessions (fast 30-minute cron runs)
 
-## Installation
+## Quick Start
+
+```bash
+# Clone the repository
+git clone https://github.com/KGoddardAdmin/claude-session-manager.git ~/projects/claude-session-manager
+
+# Run the setup script (creates DBs, symlinks, offers cron setup)
+cd ~/projects/claude-session-manager
+python3 setup.py
+```
+
+The setup script will:
+1. Create SQLite databases (`sessions.db`, `knowledge.db`)
+2. Create required directories
+3. Set up the `csm` CLI command
+4. Scan your existing Claude Code sessions
+5. Offer to extract knowledge from all sessions
+6. Offer to configure cron jobs for auto-updates
+
+## Manual Installation
+
+If you prefer manual setup:
 
 ```bash
 # Clone
 git clone https://github.com/KGoddardAdmin/claude-session-manager.git ~/projects/claude-session-manager
+cd ~/projects/claude-session-manager
 
 # Create symlink for CLI
-ln -sf ~/projects/claude-session-manager/csm ~/.local/bin/csm
+mkdir -p ~/.local/bin
+ln -sf $(pwd)/csm ~/.local/bin/csm
 
-# Initial scan
+# Initialize databases and scan sessions
 csm scan
 
-# Bulk extract knowledge from all sessions
+# Extract knowledge from all sessions
 python3 bulk_extract.py --force --update-claude
 
-# Setup cron jobs
+# Setup cron jobs (recommended)
 crontab -e
-# Add:
-# */30 * * * * /home/kkman/projects/claude-session-manager/update-context.sh
-# 0 2 * * * /home/kkman/projects/claude-session-manager/backup-db.sh
+# Add these lines:
+# */30 * * * * /home/YOUR_USER/projects/claude-session-manager/update-context.sh
+# 0 2 * * * /home/YOUR_USER/projects/claude-session-manager/backup-db.sh
 ```
 
 ## Usage
