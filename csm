@@ -1,0 +1,16 @@
+#!/bin/bash
+# Claude Session Manager - Quick access wrapper
+# Usage: csm [command] [options]
+
+CSM_DIR="/home/kkman/projects/claude-session-manager"
+cd "$CSM_DIR"
+
+case "$1" in
+    auto|auto-context)
+        shift
+        python3 auto_context.py "$@"
+        ;;
+    *)
+        python3 session_manager.py "$@"
+        ;;
+esac

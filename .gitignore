@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+
+# Databases - backed up separately, not in git
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# Cache files
+session_hashes.json
+
+# Split sessions output (large, regeneratable)
+split-sessions/
+
+# Context chain output
+context-chains/
+
+# Logs
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
