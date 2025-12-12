@@ -4,6 +4,8 @@ Claude Code Session Manager
 Parses and catalogs all Claude Code sessions with summaries of work done.
 """
 
+__version__ = "0.95.0"
+
 import json
 import os
 import sqlite3
@@ -355,6 +357,7 @@ def print_session(session: Dict, verbose: bool = False):
 
 def main():
     parser = argparse.ArgumentParser(description='Claude Code Session Manager')
+    parser.add_argument('--version', '-V', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('command', choices=['scan', 'list', 'search', 'detail', 'topics', 'stats',
                                             'splittable', 'analyze-split', 'split',
                                             'extract', 'knowledge', 'context', 'handoff'],

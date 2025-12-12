@@ -1,5 +1,9 @@
 # Claude Session Manager
 
+[![Version](https://img.shields.io/badge/version-0.95.0-blue.svg)](https://github.com/KGoddardAdmin/claude-session-manager/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Python 3.6+](https://img.shields.io/badge/python-3.6+-green.svg)](https://www.python.org/downloads/)
+
 Automatic context management for Claude Code sessions. Extracts knowledge from past sessions and injects it into new sessions to prevent repeated mistakes.
 
 ## Features
