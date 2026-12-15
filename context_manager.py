@@ -176,6 +176,138 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
         conn.commit()
 
 
+
+# --- 2026-12-15 MERGE QUALITY (owner: "make the merge fixes") ---------------
+# Graded against a known session, the per-chunk merge kept: the same fix twice
+# in different words, a stale value beside its later correction (9,000 vs
+# 12,000-char chunks), causes that just restate the problem, trivia ("re-ran
+# the script"), and figures paired with the wrong ID (139000 credited with
+# 138992's 3,004/3,000). These helpers are shared by the merge in
+# LLMExtractor.extract and the supersede step in store_knowledge.
+_STOP = set("""a an the is was were be been being am are to of in on for with at by from
+as it its this that these those and or but if then than so not no into onto via per
+we i you he she they them our your their my me us do does did done has have had
+will would can could should may might must shall up out over under just also only
+now new all any each every some more most less very when while during after before
+because since until about again""".split())
+
+
+def _toks(text: str) -> set:
+    return {(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+            for w in re.findall(r"[a-z0-9][a-z0-9_.\-]*", (text or "").lower())
+            if w not in _STOP and len(w) > 1}
+
+
+def _overlap(a: str, b: str) -> float:
+    """Overlap coefficient of content words (|A&B| / min(|A|,|B|)); robust to
+    one phrasing being much shorter than the other."""
+    ta, tb = _toks(a), _toks(b)
+    if len(ta) < 2 or len(tb) < 2:
+        return 0.0
+    return len(ta & tb) / min(len(ta), len(tb))
+
+
+def _same_text(a: str, b: str) -> bool:
+    """True when b only restates a (the 'cause' that repeats the problem)."""
+    a, b = (a or "").strip().lower(), (b or "").strip().lower()
+    if not a or not b:
+        return False
+    return (a in b or b in a or
+            __import__("difflib").SequenceMatcher(None, a, b).ratio() > 0.75 or
+            _overlap(a, b) >= 0.8)
+
+
+_SPECIFIC = re.compile(r"\d|[A-Za-z]+[_./\\][A-Za-z0-9]|[a-z][A-Z]|\b[A-Z]{2,}\b|['\"`]")
+_GENERIC_ACT = re.compile(r"^\s*(re-?ran|re-?running|re-?run|retri(ed|ng)|tr(ied|y) again|"
+                          r"fix(ed)?( the)? (it|bug|error|issue|script|build error)|"
+                          r"clear(ed)? (it|them)( safely)?|checked|investigat)", re.I)
+
+
+def _trivial(item_text: str, action: str) -> bool:
+    """Generic, unspecific housekeeping ('Re-running the script')."""
+    return bool(_GENERIC_ACT.search(action or "")) and not _SPECIFIC.search(item_text or "")
+
+
+def _nums(text: str) -> list:
+    return [n.replace(",", "") for n in re.findall(r"\d[\d,]{3,}", text or "")
+            if len(n.replace(",", "")) >= 4]
+
+
+def _figures_grounded(item_text: str, chunk: str, window: int = 300) -> bool:
+    """Every 4+ digit figure in the item must appear in its source chunk, and
+    when an item pairs 2+ figures (an ID with a result) they must sit within
+    `window` chars of each other there - catches cross-entity mix-ups."""
+    ns = list(dict.fromkeys(_nums(item_text)))
+    if not ns:
+        return True
+    flat = chunk.replace(",", "")
+    pos = {}
+    for n in ns:
+        hits = [m.start() for m in re.finditer(r"(?<!\d)%s(?!\d)" % re.escape(n), flat)]
+        if not hits:
+            return False
+        pos[n] = hits
+    if len(ns) < 2:
+        return True
+    anchor, rest = ns[0], ns[1:]
+    for p in pos[anchor]:
+        if all(any(abs(q - p) <= window for q in pos[n]) for n in rest):
+            return True
+    return False
+
+
+def _fix_key(f: dict) -> str:
+    return f"{f.get('problem', '')} {f.get('solution', '')}"
+
+
+def _dec_key(d: dict) -> str:
+    return d.get("decision", "") or ""
+
+
+def clean_items(items: list, kind: str, chunk: str = "") -> list:
+    """Normalize + filter one chunk's fixes/decisions (kind 'fix'|'decision')."""
+    out = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        it = {k: (v.strip() if isinstance(v, str) else v) for k, v in it.items()}
+        if kind == "fix":
+            p, c, sol = it.get("problem", ""), it.get("root_cause", ""), it.get("solution", "")
+            if not sol:
+                continue
+            if c and (_same_text(p, c) or _same_text(sol, c)):
+                it["root_cause"] = ""          # cause restating the problem/fix
+            if p and len(_toks(sol) - _toks(p)) <= 1:
+                continue                        # "X failure -> X fix": no content
+            if _trivial(_fix_key(it), sol):
+                continue
+            text = " ".join(str(it.get(k) or "") for k in ("problem", "root_cause", "solution"))
+        else:
+            d, r = it.get("decision", ""), it.get("reasoning", "")
+            if not d:
+                continue
+            if r and _same_text(d, r):
+                it["reasoning"] = ""
+            if _trivial(d, d):
+                continue
+            text = f"{d} {it.get('reasoning') or ''}"
+        if chunk and not _figures_grounded(text, chunk):
+            continue
+        out.append(it)
+    return out
+
+
+def merge_latest(items: list, kind: str) -> list:
+    """Collapse near-duplicates; the LATER item wins (a later chunk/run
+    supersedes an earlier value) and takes the later position."""
+    key = _fix_key if kind == "fix" else _dec_key
+    out = []
+    for it in items:
+        out = [o for o in out if _overlap(key(o), key(it)) < 0.6]
+        out.append(it)
+    return out
+
+
 class LLMExtractor:
     """LLM enrichment of session knowledge via a local Ollama model.
 
@@ -347,8 +479,14 @@ class LLMExtractor:
                 raise RuntimeError("LLM extraction failed on a chunk; checkpoint held for retry")
             if (r.get("summary") or "").strip():
                 sums.append(r["summary"].strip())
-            for k in ("fixes", "decisions", "open_issues"):
-                merged[k].extend(r.get(k) or [])
+            # filter + ground each item against ITS chunk, then merge
+            merged["fixes"].extend(clean_items(r.get("fixes"), "fix", chunk))
+            merged["decisions"].extend(clean_items(r.get("decisions"), "decision", chunk))
+            merged["open_issues"].extend(r.get("open_issues") or [])
+        merged["fixes"] = merge_latest(merged["fixes"], "fix")
+        merged["decisions"] = merge_latest(merged["decisions"], "decision")
+        merged["open_issues"] = list(dict.fromkeys(
+            str(o).strip() for o in merged["open_issues"] if str(o).strip()))
         merged["summary"] = " ".join(sums[-3:])
         return merged
 
@@ -550,15 +688,17 @@ class KnowledgeExtractor:
             llm_res = llm.extract(full_text)
             if isinstance(llm_res, dict):
                 results['llm_summary'] = (llm_res.get('summary') or '').strip()
+                # 2026-12-15: keep the LATEST items after the merge (the old
+                # [:10] kept the earliest and dropped later, more current ones)
                 results['fixes_structured'] = [
                     f for f in (llm_res.get('fixes') or []) if isinstance(f, dict)
-                ][:10]
+                ][-25:]
                 results['decisions_structured'] = [
                     d for d in (llm_res.get('decisions') or []) if isinstance(d, dict)
-                ][:10]
+                ][-25:]
                 results['llm_open_issues'] = [
                     str(o).strip() for o in (llm_res.get('open_issues') or []) if str(o).strip()
-                ][:10]
+                ][-10:]
 
         # Summary: prefer the LLM summary, fall back to raw session summaries.
         results['summary'] = results['llm_summary'] or (
@@ -623,8 +763,19 @@ class KnowledgeExtractor:
             return
         cursor = self.conn.cursor()
 
+        # 2026-12-15 SUPERSEDE: an item that restates one already stored for
+        # this SESSION (earlier run, earlier wording or stale value) replaces
+        # that row instead of sitting beside it - later run wins.
+        def _supersede(table, keycols, newkey):
+            for rid, *vals in cursor.execute(
+                    f"SELECT id, {', '.join(keycols)} FROM {table} WHERE session_id = ?",
+                    (session_id,)).fetchall():
+                if _overlap(' '.join(v or '' for v in vals), newkey) >= 0.6:
+                    cursor.execute(f"DELETE FROM {table} WHERE id = ?", (rid,))
+
         # Structured fixes (LLM-extracted) -> dedicated `fixes` table.
         for fix in extracted.get('fixes_structured', []):
+            _supersede('fixes', ['problem', 'solution'], _fix_key(fix))
             files = fix.get('files_affected', '')
             if isinstance(files, list):
                 files = ', '.join(str(f) for f in files)
@@ -643,6 +794,7 @@ class KnowledgeExtractor:
 
         # Structured decisions (LLM-extracted) -> dedicated `decisions` table.
         for dec in extracted.get('decisions_structured', []):
+            _supersede('decisions', ['decision'], _dec_key(dec))
             row = (
                 (dec.get('decision') or '')[:500],
                 (dec.get('reasoning') or '')[:500],
