@@ -40,9 +40,12 @@ OLLAMA_EXTRACT_MODEL = os.environ.get("OLLAMA_EXTRACT_MODEL", "numind/nuextract3
 OLLAMA_EXTRACT_FALLBACK = os.environ.get("OLLAMA_EXTRACT_FALLBACK", "")
 # Per-call timeout (s). CPU-pinned nuextract needed >120s on a full chunk.
 OLLAMA_EXTRACT_TIMEOUT = int(os.environ.get("OLLAMA_EXTRACT_TIMEOUT", "600"))
-# Chunk size (chars) per model call. Every chunk of new text goes to the model;
-# nothing is dropped (the old code sent only the LAST 10,000 chars).
-OLLAMA_EXTRACT_CHUNK = int(os.environ.get("OLLAMA_EXTRACT_CHUNK", "9000"))
+# Chunk size (chars) per model call, measured AFTER noise stripping. Every chunk
+# goes to the model; nothing is dropped (the old code sent only the LAST 10,000).
+# Benchmarked 2026-12-15 on cleaned text (GPU): 6k=91s/noisy+misread options as
+# decisions, 9k=71s/some false items, 12k=48s/most accurate, 18k=33s/drops most
+# items. 12,000 is the accuracy/efficiency point.
+OLLAMA_EXTRACT_CHUNK = int(os.environ.get("OLLAMA_EXTRACT_CHUNK", "12000"))
 # Primary stays warm across a batch (calls are seconds apart) then unloads after
 # this idle window; the fallback ALWAYS uses "0" (unload instantly after firing)
 # so it never lingers co-resident with the primary and inflates VRAM.
@@ -188,12 +191,17 @@ class LLMExtractor:
         "type": "object",
         "properties": {
             "summary": {"type": "string"},
-            "open_issues": {"type": "array", "items": {"type": "string"}},
-            "fixes": {"type": "array", "items": {"type": "object", "properties": {
+            # 2026-12-15: maxItems stops runaway lists (115 "open issues" from
+            # 36k chars); required sub-fields stop empty {files_affected}-only
+            # fixes and empty decisions.
+            "open_issues": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
+            "fixes": {"type": "array", "maxItems": 8, "items": {"type": "object", "properties": {
                 "problem": {"type": "string"}, "root_cause": {"type": "string"},
-                "solution": {"type": "string"}, "files_affected": {"type": "string"}}}},
-            "decisions": {"type": "array", "items": {"type": "object", "properties": {
-                "decision": {"type": "string"}, "reasoning": {"type": "string"}}}},
+                "solution": {"type": "string"}, "files_affected": {"type": "string"}},
+                "required": ["problem", "solution"]}},
+            "decisions": {"type": "array", "maxItems": 8, "items": {"type": "object", "properties": {
+                "decision": {"type": "string"}, "reasoning": {"type": "string"}},
+                "required": ["decision"]}},
         },
         "required": ["summary", "fixes", "decisions"],
     }
@@ -236,7 +244,8 @@ class LLMExtractor:
             # jank on the workstation (GPU power/PCIe transients). 30-core
             # CPU chews a 3GB Q4 fine; background job so speed is irrelevant.
             # Restore GPU: OLLAMA_EXTRACT_NUM_GPU=99
-            "options": {"temperature": 0.2, "num_ctx": 8192,
+            # num_predict: safety stop for runaway output (normal ~1,100 tokens).
+            "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 3000,
                         "num_gpu": int(os.environ.get("OLLAMA_EXTRACT_NUM_GPU", "0"))},
             "messages": [
                 {"role": "system", "content": self.SYS_INSTRUCTION},
@@ -259,6 +268,26 @@ class LLMExtractor:
             return json.loads(match.group(0))
         except Exception:
             return None
+
+    # Injected harness noise: auto-recall hook blocks, environment notices and
+    # system reminders. ~60% of a busy session's text; never real work.
+    _NOISE_HDR = re.compile(r"^(UserPromptSubmit hook additional context:|Unified-brain auto-recall"
+                            r"|Documents & memory:|Knowledge-graph facts|# Environment update)")
+    _NOISE_ITEM = re.compile(r"^\s*- (\[(memory|vault|ai-memory|code|intel|graph:[^\]]*|person|ai-stack)\]"
+                             r"|Primary working directory:)")
+
+    @classmethod
+    def clean(cls, text: str) -> str:
+        out, skipping = [], False
+        for line in text.splitlines():
+            if cls._NOISE_HDR.match(line):
+                skipping = True
+                continue
+            if skipping and (cls._NOISE_ITEM.match(line) or not line.strip()):
+                continue
+            skipping = False
+            out.append(line)
+        return re.sub(r"<system-reminder>.*?</system-reminder>", "", "\n".join(out), flags=re.S)
 
     @staticmethod
     def _chunks(text: str, size: int):
@@ -301,6 +330,9 @@ class LLMExtractor:
             return None
         merged = {"summary": "", "fixes": [], "decisions": [], "open_issues": []}
         sums = []
+        transcript = self.clean(transcript)
+        if not transcript.strip():
+            return None
         for chunk in self._chunks(transcript, OLLAMA_EXTRACT_CHUNK):
             r = self._one(chunk)
             if r is None:
