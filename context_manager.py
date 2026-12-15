@@ -34,7 +34,15 @@ CONTEXT_DIR = PROJECT_DIR / "context-chains"
 # Ollama config for LLM-based extraction (graceful fallback if unavailable).
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_EXTRACT_MODEL = os.environ.get("OLLAMA_EXTRACT_MODEL", "numind/nuextract3:Q4_K_M")
-OLLAMA_EXTRACT_FALLBACK = os.environ.get("OLLAMA_EXTRACT_FALLBACK", "qwen3:4b-instruct-2507-q4_K_M")
+# 2026-12-15 (owner): no fallback by default. The qwen3-4b fallback loaded ~8 GB
+# every time nuextract hit the timeout; nuextract now gets enough time instead.
+# Re-enable with OLLAMA_EXTRACT_FALLBACK=qwen3:4b-instruct-2507-q4_K_M
+OLLAMA_EXTRACT_FALLBACK = os.environ.get("OLLAMA_EXTRACT_FALLBACK", "")
+# Per-call timeout (s). CPU-pinned nuextract needed >120s on a full chunk.
+OLLAMA_EXTRACT_TIMEOUT = int(os.environ.get("OLLAMA_EXTRACT_TIMEOUT", "600"))
+# Chunk size (chars) per model call. Every chunk of new text goes to the model;
+# nothing is dropped (the old code sent only the LAST 10,000 chars).
+OLLAMA_EXTRACT_CHUNK = int(os.environ.get("OLLAMA_EXTRACT_CHUNK", "9000"))
 # Primary stays warm across a batch (calls are seconds apart) then unloads after
 # this idle window; the fallback ALWAYS uses "0" (unload instantly after firing)
 # so it never lingers co-resident with the primary and inflates VRAM.
@@ -202,7 +210,7 @@ class LLMExtractor:
 
     def __init__(self, model: str = OLLAMA_EXTRACT_MODEL,
                  fallback: str = OLLAMA_EXTRACT_FALLBACK,
-                 url: str = OLLAMA_URL, timeout: int = 120):
+                 url: str = OLLAMA_URL, timeout: int = OLLAMA_EXTRACT_TIMEOUT):
         self.model = model
         self.fallback = fallback
         self.url = url
@@ -233,7 +241,7 @@ class LLMExtractor:
             "messages": [
                 {"role": "system", "content": self.SYS_INSTRUCTION},
                 {"role": "user", "content":
-                    f"Transcript (may be truncated):\n\"\"\"\n{transcript[-10000:]}\n\"\"\"\nReturn the JSON now."},
+                    f"Transcript:\n\"\"\"\n{transcript}\n\"\"\"\nReturn the JSON now."},
             ],
         }).encode("utf-8")
         req = urllib.request.Request(
@@ -252,26 +260,57 @@ class LLMExtractor:
         except Exception:
             return None
 
-    def extract(self, transcript: str) -> Optional[Dict]:
-        """Gated primary -> fallback chain. Returns parsed dict or None.
+    @staticmethod
+    def _chunks(text: str, size: int):
+        """Split on line boundaries into pieces of at most ~size chars."""
+        out, cur, n = [], [], 0
+        for line in text.splitlines():
+            while len(line) > size:          # one giant line: hard-split it
+                if cur:
+                    out.append("\n".join(cur)); cur, n = [], 0
+                out.append(line[:size]); line = line[size:]
+            if n + len(line) + 1 > size and cur:
+                out.append("\n".join(cur)); cur, n = [], 0
+            cur.append(line); n += len(line) + 1
+        if cur:
+            out.append("\n".join(cur))
+        return [c for c in out if c.strip()]
 
-        The primary keeps warm across a batch (calls are seconds apart); the
-        fallback uses keep_alive="0" so it unloads instantly and never lingers
-        co-resident with the primary.
-        """
-        if not transcript or not transcript.strip():
-            return None
+    def _one(self, chunk: str) -> Optional[Dict]:
         for mdl, keep_alive in ((self.model, OLLAMA_PRIMARY_KEEP_ALIVE),
                                 (self.fallback, "0")):
             if not mdl:
                 continue
             try:
-                parsed = self._chat(mdl, transcript, keep_alive=keep_alive)
-            except Exception:
+                parsed = self._chat(mdl, chunk, keep_alive=keep_alive)
+            except Exception as e:  # noqa: BLE001
+                print(f"  extract: {mdl} failed on {len(chunk)} chars: {str(e)[:80]}")
                 parsed = None
             if isinstance(parsed, dict) and parsed:
                 return parsed
         return None
+
+    def extract(self, transcript: str) -> Optional[Dict]:
+        """Run EVERY chunk of the new text through the model and merge.
+
+        Returns the merged dict, None for empty input. Raises RuntimeError if
+        any chunk fails, so the caller does NOT advance the byte checkpoint and
+        the same text is retried next run instead of being silently skipped.
+        """
+        if not transcript or not transcript.strip():
+            return None
+        merged = {"summary": "", "fixes": [], "decisions": [], "open_issues": []}
+        sums = []
+        for chunk in self._chunks(transcript, OLLAMA_EXTRACT_CHUNK):
+            r = self._one(chunk)
+            if r is None:
+                raise RuntimeError("LLM extraction failed on a chunk; checkpoint held for retry")
+            if (r.get("summary") or "").strip():
+                sums.append(r["summary"].strip())
+            for k in ("fixes", "decisions", "open_issues"):
+                merged[k].extend(r.get(k) or [])
+        merged["summary"] = " ".join(sums[-3:])
+        return merged
 
 
 class KnowledgeExtractor:
