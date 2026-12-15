@@ -15,8 +15,11 @@ Architecture:
 """
 
 import json
+import os
 import re
 import sqlite3
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -27,6 +30,15 @@ CLAUDE_DIR = Path.home() / ".claude"
 PROJECT_DIR = Path.home() / "projects/claude-session-manager"
 KNOWLEDGE_DB = PROJECT_DIR / "knowledge.db"
 CONTEXT_DIR = PROJECT_DIR / "context-chains"
+
+# Ollama config for LLM-based extraction (graceful fallback if unavailable).
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_EXTRACT_MODEL = os.environ.get("OLLAMA_EXTRACT_MODEL", "numind/nuextract3:Q4_K_M")
+OLLAMA_EXTRACT_FALLBACK = os.environ.get("OLLAMA_EXTRACT_FALLBACK", "qwen3:4b-instruct-2507-q4_K_M")
+# Primary stays warm across a batch (calls are seconds apart) then unloads after
+# this idle window; the fallback ALWAYS uses "0" (unload instantly after firing)
+# so it never lingers co-resident with the primary and inflates VRAM.
+OLLAMA_PRIMARY_KEEP_ALIVE = os.environ.get("OLLAMA_PRIMARY_KEEP_ALIVE", "2m")
 
 
 def init_knowledge_db(db_path: Path) -> sqlite3.Connection:
@@ -114,8 +126,152 @@ def init_knowledge_db(db_path: Path) -> sqlite3.Connection:
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_fixes_project ON fixes(project)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project)")
 
+    # 2026-12-05 INCREMENTAL EXTRACTION (owner: "fix it so it isn't chewing
+    # through the already processed sections of the files"): JSONL session
+    # files are append-only, so a byte-offset checkpoint per session lets each
+    # pass process ONLY newly appended lines. Kills the 30-min full-file
+    # re-parse + re-LLM of active sessions (the 15-core nuextract grind).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS session_progress (
+            session_id TEXT PRIMARY KEY,
+            processed_bytes INTEGER NOT NULL DEFAULT 0,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT
+        )
+    """)
+    # content-hash columns + unique indexes turn fixes/decisions inserts into
+    # idempotent INSERT OR IGNORE (replaces the DELETE-everything pattern that
+    # forced full re-extraction to avoid duplicates).
+    for tbl in ('fixes', 'decisions'):
+        _ensure_column(conn, tbl, 'content_hash', 'TEXT')
+        cursor.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS ux_{tbl}_hash ON {tbl}(session_id, content_hash)")
+
+    # Lightweight additive migrations: older knowledge.db files predate some
+    # columns. Add them if missing so INSERTs below don't fail.
+    _ensure_column(conn, 'context_snapshots', 'done', 'TEXT')
+
     conn.commit()
     return conn
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str):
+    """Add a column to a table if it does not already exist (additive only)."""
+    cur = conn.cursor()
+    cur.execute(f"PRAGMA table_info({table})")
+    existing = {row[1] for row in cur.fetchall()}
+    if column not in existing:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        conn.commit()
+
+
+class LLMExtractor:
+    """LLM enrichment of session knowledge via a local Ollama model.
+
+    Uses /api/chat with grammar-constrained JSON (EXTRACT_SCHEMA) so output is
+    reliably parseable for any model. A gate falls back to a second model on any
+    parse failure / empty response, and finally returns None (graceful) if both
+    fail - callers then keep the task-parsed signals and write no garbage.
+    """
+
+    # JSON schema used for Ollama `format` (grammar-constrained decoding) to
+    # guarantee valid JSON regardless of model quirks.
+    EXTRACT_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "open_issues": {"type": "array", "items": {"type": "string"}},
+            "fixes": {"type": "array", "items": {"type": "object", "properties": {
+                "problem": {"type": "string"}, "root_cause": {"type": "string"},
+                "solution": {"type": "string"}, "files_affected": {"type": "string"}}}},
+            "decisions": {"type": "array", "items": {"type": "object", "properties": {
+                "decision": {"type": "string"}, "reasoning": {"type": "string"}}}},
+        },
+        "required": ["summary", "fixes", "decisions"],
+    }
+
+    SYS_INSTRUCTION = (
+        "You are a structured work-log extractor. Fill the JSON schema from the "
+        "session transcript. Be TERSE: 'summary' is ONE sentence (max ~25 words) "
+        "with no preamble and no 'The user/session...' framing. Each fix/decision "
+        "field is a short clause (max ~15 words); omit root_cause/reasoning if not "
+        "clearly stated. 'open_issues' are short phrases. Include only items "
+        "supported by the transcript; never invent. Prefer fewer, high-signal "
+        "entries over many low-value ones."
+    )
+
+    def __init__(self, model: str = OLLAMA_EXTRACT_MODEL,
+                 fallback: str = OLLAMA_EXTRACT_FALLBACK,
+                 url: str = OLLAMA_URL, timeout: int = 120):
+        self.model = model
+        self.fallback = fallback
+        self.url = url
+        self.timeout = timeout
+
+    def available(self) -> bool:
+        try:
+            req = urllib.request.Request(f"{self.url}/api/tags", method="GET")
+            urllib.request.urlopen(req, timeout=4).read()
+            return True
+        except Exception:
+            return False
+
+    def _chat(self, model: str, transcript: str, keep_alive: str = "2m") -> Optional[Dict]:
+        """One constrained-generation attempt; returns parsed dict or None."""
+        body = json.dumps({
+            "model": model,
+            "format": self.EXTRACT_SCHEMA,
+            "stream": False,
+            "keep_alive": keep_alive,
+            # 2026-10-21: extraction pinned to CPU by default (num_gpu=0).
+            # GPU bursts from this every-30-min cron were causing USB mouse
+            # jank on the workstation (GPU power/PCIe transients). 30-core
+            # CPU chews a 3GB Q4 fine; background job so speed is irrelevant.
+            # Restore GPU: OLLAMA_EXTRACT_NUM_GPU=99
+            "options": {"temperature": 0.2, "num_ctx": 8192,
+                        "num_gpu": int(os.environ.get("OLLAMA_EXTRACT_NUM_GPU", "0"))},
+            "messages": [
+                {"role": "system", "content": self.SYS_INSTRUCTION},
+                {"role": "user", "content":
+                    f"Transcript (may be truncated):\n\"\"\"\n{transcript[-10000:]}\n\"\"\"\nReturn the JSON now."},
+            ],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.url}/api/chat", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = (data.get("message") or {}).get("content", "")
+        # Strip any stray reasoning traces before extracting JSON.
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+        match = re.search(r"\{.*\}", content, re.DOTALL)
+        if not match:
+            return None
+        try:
+            return json.loads(match.group(0))
+        except Exception:
+            return None
+
+    def extract(self, transcript: str) -> Optional[Dict]:
+        """Gated primary -> fallback chain. Returns parsed dict or None.
+
+        The primary keeps warm across a batch (calls are seconds apart); the
+        fallback uses keep_alive="0" so it unloads instantly and never lingers
+        co-resident with the primary.
+        """
+        if not transcript or not transcript.strip():
+            return None
+        for mdl, keep_alive in ((self.model, OLLAMA_PRIMARY_KEEP_ALIVE),
+                                (self.fallback, "0")):
+            if not mdl:
+                continue
+            try:
+                parsed = self._chat(mdl, transcript, keep_alive=keep_alive)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and parsed:
+                return parsed
+        return None
 
 
 class KnowledgeExtractor:
@@ -144,20 +300,78 @@ class KnowledgeExtractor:
         self.conn = conn
 
     def extract_from_session(self, session_file: Path, project: str = 'general') -> Dict:
-        """Extract knowledge from a session file."""
+        """Extract knowledge from a session file — INCREMENTALLY.
+
+        2026-12-05: processes only bytes appended since the last pass
+        (session JSONL files are append-only). Unchanged files return
+        {'_unchanged': True} without touching the LLM at all; the regex
+        pass and the nuextract call see only new lines. The byte offset
+        advances to the last complete newline so a partially-written
+        final line is picked up on the next pass.
+        """
+        # ---- incremental gate ----
+        try:
+            file_size = session_file.stat().st_size
+        except OSError:
+            return {'_unchanged': True}
+        prow = self.conn.execute(
+            "SELECT processed_bytes FROM session_progress WHERE session_id = ?",
+            (session_file.stem,)).fetchone()
+        processed_bytes = prow[0] if prow else 0
+        if file_size <= processed_bytes:
+            # nothing new (or truncated/rotated file - treat smaller files as
+            # fully processed to avoid re-chewing; a rotated file gets a new
+            # session id anyway)
+            if prow and file_size < processed_bytes:
+                self.conn.execute(
+                    "UPDATE session_progress SET processed_bytes=?, file_size=? WHERE session_id=?",
+                    (file_size, file_size, session_file.stem))
+                self.conn.commit()
+            return {'_unchanged': True}
+
+        # read ONLY the new bytes; keep complete lines (the final partial
+        # line stays unprocessed until the writer finishes it)
+        with open(session_file, 'rb') as f:
+            f.seek(processed_bytes)
+            new_raw = f.read(file_size - processed_bytes)
+        last_nl = new_raw.rfind(b'\n')
+        if last_nl < 0:
+            return {'_unchanged': True}  # no complete new line yet
+        new_bytes = processed_bytes + last_nl + 1
+        new_text = new_raw[:last_nl + 1].decode('utf-8', errors='replace')
+
         results = {
             'fixes': [],
             'decisions': [],
             'learnings': [],
             'files_touched': set(),
             'summary': '',
+            # Objective done / not-done / blocked signals parsed from the
+            # harness task tools (TaskCreate / TaskUpdate). These are far
+            # higher quality than the regex fragments below.
+            'done': [],        # TaskUpdate -> status=completed
+            'next_steps': [],  # TaskCreate + TaskUpdate -> pending/in_progress
+            'blocked': [],     # TaskUpdate -> status=blocked
+            'open_issues': '',
+            # LLM-enriched structured fields (populated by LLMExtractor).
+            'llm_summary': '',
+            'llm_open_issues': [],
+            'fixes_structured': [],      # [{problem, root_cause, solution, files_affected}]
+            'decisions_structured': [],  # [{decision, reasoning}]
         }
 
         messages = []
         summaries = []
 
-        with open(session_file, 'r', encoding='utf-8') as f:
-            for line in f:
+        # taskId -> subject map. TaskCreate returns the assigned numeric id in
+        # its tool_result ("Task #N created successfully: <subject>"); we
+        # correlate via tool_use_id. TaskUpdate almost always carries only
+        # {taskId, status}, so without this map completed tasks would have no
+        # label and the daily "done" list would be empty.
+        task_map: Dict[str, str] = {}
+        pending_creates: Dict[str, str] = {}  # tool_use_id -> subject
+
+        for line in new_text.splitlines():
                 try:
                     data = json.loads(line.strip())
                     msg_type = data.get('type')
@@ -175,10 +389,61 @@ class KnowledgeExtractor:
                                         if c.get('type') == 'text':
                                             messages.append(c.get('text', ''))
                                         elif c.get('type') == 'tool_use':
+                                            tool_input = c.get('input', {}) or {}
+                                            tool_name = c.get('name', '')
+
                                             # Track files being edited
-                                            tool_input = c.get('input', {})
                                             if 'file_path' in tool_input:
                                                 results['files_touched'].add(tool_input['file_path'])
+
+                                            # Track task completion (objective done /
+                                            # not-done / blocked signal from the harness
+                                            # task tools - this is what feeds the daily
+                                            # activity log).
+                                            if tool_name == 'TaskUpdate':
+                                                status = (tool_input.get('status') or '').lower()
+                                                task_id = str(tool_input.get('taskId') or '')
+                                                label = (tool_input.get('subject')
+                                                         or tool_input.get('activeForm')
+                                                         or tool_input.get('description') or '').strip()
+                                                # Enrich the map when a subject is present
+                                                if label and task_id:
+                                                    task_map[task_id] = label
+                                                # Resolve bare {taskId, status} updates
+                                                if not label and task_id and task_id in task_map:
+                                                    label = task_map[task_id]
+                                                if label:
+                                                    if status == 'completed':
+                                                        results['done'].append(label)
+                                                    elif status == 'blocked':
+                                                        results['blocked'].append(label)
+                                                    elif status in ('pending', 'in_progress'):
+                                                        results['next_steps'].append(f"[{status}] {label}")
+                                            elif tool_name == 'TaskCreate':
+                                                label = (tool_input.get('subject')
+                                                         or tool_input.get('activeForm') or '').strip()
+                                                if label:
+                                                    toolu_id = c.get('id')
+                                                    if toolu_id:
+                                                        pending_creates[toolu_id] = label
+                                                    results['next_steps'].append(f"[pending] {label}")
+
+                    elif msg_type == 'user':
+                        # Resolve TaskCreate results to populate task_map.
+                        msg = data.get('message', {})
+                        if isinstance(msg, dict):
+                            content = msg.get('content', [])
+                            if isinstance(content, list):
+                                for c in content:
+                                    if isinstance(c, dict) and c.get('type') == 'tool_result':
+                                        toolu_id = c.get('tool_use_id')
+                                        if toolu_id in pending_creates:
+                                            raw = c.get('content', '')
+                                            txt = raw if isinstance(raw, str) else json.dumps(raw)
+                                            m = re.search(r'Task #(\d+)', txt)
+                                            subject = pending_creates.pop(toolu_id, '')
+                                            if m and subject:
+                                                task_map[m.group(1)] = subject
 
                 except json.JSONDecodeError:
                     continue
@@ -198,48 +463,137 @@ class KnowledgeExtractor:
             for match in re.finditer(pattern, full_text, re.IGNORECASE):
                 results['learnings'].append(match.group(0))
 
-        # Use summaries as the session summary
-        results['summary'] = ' | '.join(summaries[:10]) if summaries else ''
+        # LLM enrichment: clean structured summary / fixes / decisions /
+        # open_issues from a local Ollama model. Falls back silently to the
+        # regex + task signals above if Ollama is unavailable.
+        llm = LLMExtractor()
+        if llm.available():
+            llm_res = llm.extract(full_text)
+            if isinstance(llm_res, dict):
+                results['llm_summary'] = (llm_res.get('summary') or '').strip()
+                results['fixes_structured'] = [
+                    f for f in (llm_res.get('fixes') or []) if isinstance(f, dict)
+                ][:10]
+                results['decisions_structured'] = [
+                    d for d in (llm_res.get('decisions') or []) if isinstance(d, dict)
+                ][:10]
+                results['llm_open_issues'] = [
+                    str(o).strip() for o in (llm_res.get('open_issues') or []) if str(o).strip()
+                ][:10]
+
+        # Summary: prefer the LLM summary, fall back to raw session summaries.
+        results['summary'] = results['llm_summary'] or (
+            ' | '.join(summaries[:10]) if summaries else ''
+        )
         results['files_touched'] = list(results['files_touched'])
+
+        # Deduplicate the task signals (preserving order); a task that was
+        # completed should not also appear as pending.
+        results['done'] = list(dict.fromkeys(results['done']))[:20]
+        done_set = set(results['done'])
+        results['next_steps'] = [
+            n for n in dict.fromkeys(results['next_steps'])
+            if n.split('] ', 1)[-1].strip() not in done_set
+        ][:20]
+        results['blocked'] = list(dict.fromkeys(results['blocked']))[:20]
+        issue_lines = [f"- {b}" for b in results['blocked']] + [
+            f"- {o}" for o in results['llm_open_issues']
+        ]
+        results['open_issues'] = '\n'.join(dict.fromkeys(issue_lines)) if issue_lines else ''
+
+        # ---- merge task signals with the previous snapshot (incremental view
+        # is per-pass; done/next_steps must stay cumulative per session) ----
+        try:
+            prev = self.conn.execute(
+                "SELECT done, next_steps FROM context_snapshots WHERE session_id = ?",
+                (session_file.stem,)).fetchone()
+            if prev:
+                prev_done = json.loads(prev[0] or '[]')
+                prev_next = (prev[1] or '').split('\n') if prev[1] else []
+                done_set = set(prev_done)
+                results['done'] = list(dict.fromkeys(prev_done + results['done']))[:40]
+                newly_done = {n.split('] ', 1)[-1].strip() for n in results['next_steps']
+                              if n.split('] ', 1)[-1].strip() in done_set}
+                results['next_steps'] = [
+                    n for n in dict.fromkeys(results['next_steps'] + prev_next)
+                    if n.split('] ', 1)[-1].strip() not in done_set
+                ][:40]
+        except Exception:
+            pass
+
+        # ---- advance the byte checkpoint (AFTER successful extraction) ----
+        self.conn.execute("""
+            INSERT OR REPLACE INTO session_progress
+            (session_id, processed_bytes, file_size, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        """, (session_file.stem, new_bytes, file_size))
+        self.conn.commit()
 
         return results
 
     def store_knowledge(self, session_id: str, project: str, extracted: Dict):
-        """Store extracted knowledge in the database."""
+        """Store extracted knowledge (incremental-safe: no full-session wipes).
+
+        2026-12-05: with byte-offset extraction the dict contains ONLY this
+        pass's new findings - the old DELETE-everything pattern would destroy
+        prior rows. Rows are now INSERT OR IGNORE keyed on a content hash, so
+        re-delivered duplicates are no-ops and history accumulates. The
+        context snapshot stays INSERT OR REPLACE (one scalar row per session,
+        merged cumulatively by the caller)."""
+        if extracted.get('_unchanged'):
+            return
         cursor = self.conn.cursor()
 
-        # Store fixes
-        for fix in extracted['fixes'][:20]:  # Limit to avoid noise
+        # Structured fixes (LLM-extracted) -> dedicated `fixes` table.
+        for fix in extracted.get('fixes_structured', []):
+            files = fix.get('files_affected', '')
+            if isinstance(files, list):
+                files = ', '.join(str(f) for f in files)
+            row = (
+                (fix.get('problem') or '')[:500],
+                (fix.get('root_cause') or '')[:500],
+                (fix.get('solution') or '')[:1000],
+                str(files)[:300],
+            )
             cursor.execute("""
-                INSERT INTO knowledge (session_id, project, category, title, content, keywords)
-                VALUES (?, ?, 'fix', ?, ?, ?)
-            """, (session_id, project, fix[:100], fix, self._extract_keywords(fix)))
+                INSERT OR IGNORE INTO fixes (session_id, project, problem, root_cause,
+                                   solution, files_affected, content_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (session_id, project) + row +
+                (hashlib.sha1('|'.join(row).encode()).hexdigest(),))
 
-        # Store decisions
-        for decision in extracted['decisions'][:10]:
+        # Structured decisions (LLM-extracted) -> dedicated `decisions` table.
+        for dec in extracted.get('decisions_structured', []):
+            row = (
+                (dec.get('decision') or '')[:500],
+                (dec.get('reasoning') or '')[:500],
+            )
             cursor.execute("""
-                INSERT INTO knowledge (session_id, project, category, title, content, keywords)
-                VALUES (?, ?, 'decision', ?, ?, ?)
-            """, (session_id, project, decision[:100], decision, self._extract_keywords(decision)))
+                INSERT OR IGNORE INTO decisions (session_id, project, decision, reasoning, content_hash)
+                VALUES (?, ?, ?, ?, ?)
+            """, (session_id, project) + row +
+                (hashlib.sha1('|'.join(row).encode()).hexdigest(),))
 
-        # Store learnings
-        for learning in extracted['learnings'][:10]:
-            cursor.execute("""
-                INSERT INTO knowledge (session_id, project, category, title, content, keywords)
-                VALUES (?, ?, 'learning', ?, ?, ?)
-            """, (session_id, project, learning[:100], learning, self._extract_keywords(learning)))
+        # recent_changes: prefer clean structured fix problems, fall back to regex.
+        recent = [f.get('problem', '') for f in extracted.get('fixes_structured', [])[:5]
+                  if f.get('problem')] or extracted.get('fixes', [])[:5]
 
-        # Store context snapshot
+        # Store context snapshot (summary / open_issues / next_steps / done,
+        # which ContextInjector.get_project_context already reads).
         cursor.execute("""
             INSERT OR REPLACE INTO context_snapshots
-            (session_id, project, summary, active_files, recent_changes)
-            VALUES (?, ?, ?, ?, ?)
+            (session_id, project, summary, active_files, recent_changes,
+             open_issues, next_steps, done)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             session_id,
             project,
-            extracted['summary'],
-            json.dumps(extracted['files_touched']),
-            json.dumps(extracted['fixes'][:5])
+            extracted.get('summary', ''),
+            json.dumps(extracted.get('files_touched', [])),
+            json.dumps(recent),
+            extracted.get('open_issues', ''),
+            '\n'.join(extracted.get('next_steps', [])),
+            json.dumps(extracted.get('done', [])),
         ))
 
         self.conn.commit()
@@ -328,7 +682,7 @@ class ContextInjector:
 
         sql = f"""
             SELECT id, project, category, title, content, importance, access_count
-            FROM knowledge
+            FROM knowledge_legacy
             WHERE ({keyword_conditions})
         """
 
@@ -355,7 +709,7 @@ class ContextInjector:
 
             # Update access count
             cursor.execute(
-                "UPDATE knowledge SET access_count = access_count + 1, last_accessed = ? WHERE id = ?",
+                "UPDATE knowledge_legacy SET access_count = access_count + 1, last_accessed = ? WHERE id = ?",
                 (datetime.now().isoformat(), row[0])
             )
 
