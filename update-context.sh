@@ -6,6 +6,15 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# 2026-12-05: single-run guard - the incremental bootstrap pass can exceed the
+# 30-min cron cadence; a second concurrent extractor would double-chew and race
+# on the byte-offset checkpoints. Overlapping ticks exit immediately.
+exec 9>"$SCRIPT_DIR/.update-context.lock"
+if ! flock -n 9; then
+    echo "$(date): previous run still active - skipping this tick" >> "$SCRIPT_DIR/update.log"
+    exit 0
+fi
+
 # First scan for new sessions (quick)
 python3 session_manager.py scan >/dev/null 2>&1
 
