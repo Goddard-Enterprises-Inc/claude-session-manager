@@ -306,7 +306,11 @@ class LLMExtractor:
         return [c for c in out if c.strip()]
 
     def _one(self, chunk: str) -> Optional[Dict]:
+        # The primary gets 2 attempts: at temperature 0.2 it occasionally emits
+        # invalid JSON on a chunk that parses fine on a re-run (2026-12-15), and
+        # one bad chunk would otherwise fail the whole session.
         for mdl, keep_alive in ((self.model, OLLAMA_PRIMARY_KEEP_ALIVE),
+                                (self.model, OLLAMA_PRIMARY_KEEP_ALIVE),
                                 (self.fallback, "0")):
             if not mdl:
                 continue
