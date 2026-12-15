@@ -238,6 +238,10 @@ class LLMExtractor:
             "model": model,
             "format": self.EXTRACT_SCHEMA,
             "stream": False,
+            # 2026-12-15: nuextract3 "thinks" by default; on some chunks it spent
+            # the whole num_predict budget thinking and returned EMPTY content
+            # (session 3e3d8954 chunk 2). Off: 817 vs 1,484 tokens, 37s vs 127s.
+            "think": False,
             "keep_alive": keep_alive,
             # 2026-10-21: extraction pinned to CPU by default (num_gpu=0).
             # GPU bursts from this every-30-min cron were causing USB mouse
